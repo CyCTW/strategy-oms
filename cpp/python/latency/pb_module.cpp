@@ -39,9 +39,10 @@ PYBIND11_MODULE(oms_lat_pb, m) {
            });
 
   py::class_<Fixture>(m, "Fixture")
-      .def(py::init<std::size_t, std::size_t, std::size_t>(),
+      .def(py::init<std::size_t, std::size_t, std::size_t, std::size_t,
+                    std::size_t>(),
            py::arg("width") = 32, py::arg("ticks") = 100'000,
-           py::arg("depth") = 0)
+           py::arg("depth") = 0, py::arg("per_level") = 1, py::arg("far") = 0)
       .def_property_readonly("handle", &Fixture::handle)
       .def_property_readonly("book", &Fixture::book)
       // memoryview over the production Snapshot binding (buffer protocol);

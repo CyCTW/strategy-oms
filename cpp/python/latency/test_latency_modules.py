@@ -139,3 +139,47 @@ def test_push_noview_and_args_see_fresh_snapshot():
     tops = []
     g.run(3, lambda: tops.append((gs[0], gs[1])), noview=True)
     assert tops == [(i + 5, 100_019 + i) for i in range(3)]
+
+
+@pytest.mark.parametrize("per_level,far", [(1, 0), (3, 0), (1, 2_000),
+                                           (7, 100_000)])
+def test_larger_books_keep_shape_and_snapshot(per_level, far):
+    # Fixture used by bench_scale.py: 16 near levels x per_level orders plus
+    # `far` resting orders below the market (wrapping onto shared levels past
+    # 87,999). The order count and the near shape stay constant while the
+    # market moves; the snapshot matches pulled levels and order IDs.
+    width, ticks = 16, 3 * per_level * 16 + 5
+    f = oms_lat_pb.Fixture(width, ticks + 10, 8, per_level, far)
+    h, snap = f.handle, f.snapshot
+    far_levels = min(far, 87_999)
+    ids = np.zeros(per_level + 4, dtype=np.uint64)
+    seen = set()
+    for t in range(ticks + 1):
+        if t:
+            f.step()
+
+        def check(v):
+            b = v.best(h)
+            # Best level holds 1..per_level orders, the rest of the cluster
+            # per_level each, and the total resting count is unchanged.
+            top = v.level(h, b).order_count
+            assert 1 <= top <= per_level
+            assert v.reserved(h) == 10 * (width * per_level + far + 2)
+            assert v.orders_at_into(h, b, ids) == top
+            seen.add(tuple(sorted(ids[:top].tolist())))
+            assert v.level(h, b - 1).order_count == per_level
+            n = snap[2]
+            assert snap[1] == b and n == 8 and snap[3] == v.reserved(h)
+            rows = v.levels(h, b - 7, b)[::-1]
+            assert [snap[5 + 8 * i] for i in range(n)] == rows["price"].tolist()
+            assert [snap[6 + 8 * i] for i in range(n)] == rows["confirmed"].tolist()
+            assert [snap[12 + 8 * i] for i in range(n)] == rows["order_count"].tolist()
+            if far:
+                lv = v.levels(h, 10_001, 98_000)
+                assert len(lv) == far_levels
+                assert int(lv["order_count"].sum()) == far
+            return b
+        b = f.read(check)
+    # Best moved once per per_level ticks.
+    assert b == 100_000 + width - 1 + -(-ticks // per_level)
+    assert len(seen) > 1

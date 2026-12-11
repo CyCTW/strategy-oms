@@ -1,6 +1,6 @@
 # Python 存取延遲：找出最低延遲的做法
 
-目標：Python 策略在同一個程序內讀取 C++ OMS（價格索引用 128 格滑動視窗）時，延遲最低的做法是什麼。比較範圍包括綁定方式、資料格式和呼叫方向。完整表格見 [量測摘要](python-latency-results.md)，原始資料見 [results/python-latency-2026-12-11-linux](results/python-latency-2026-12-11-linux/)。
+目標：Python 策略在同一個程序內讀取 C++ OMS（價格索引用 128 格滑動視窗）時，延遲最低的做法是什麼。比較範圍包括綁定方式、資料格式和呼叫方向。完整表格見 [量測摘要](python-latency-results.md)，原始資料見 [results/python-latency-2026-12-11-linux](results/python-latency-2026-12-11-linux/)；掛單數放大的資料見 [results/python-latency-scale-2026-12-11-linux](results/python-latency-scale-2026-12-11-linux/)。
 
 ## 結論
 
@@ -116,6 +116,35 @@ class Strategy:
 - **手寫 C API**：比 nanobind 只快約 10%，維護成本高。
 - **pybind11 先綁定方法**：約快 20%，但每個 tick 都會建立新的 View，綁好的方法沒辦法跨 tick 重用。
 
+## 掛單數較多時
+
+前面的量測只有 34 張掛單。為了確認掛單變多後結論是否還成立，`bench_scale.py` 用同一個 tick 迴圈（正式 pybind11 模組）測了兩種放大方式：
+
+- **`spread.N`**：最佳價附近仍是 32 檔、每檔 1 張，另外在市價下方放 N 張靜止掛單。每張單盡量放在不同價位，最多 87,999 個價位，超過後幾張共用一個價位。這種情況下，價格索引裡會有很多價位。
+- **`stacked.K`**：最佳價附近 32 檔，每檔 K 張。策略讀到的價位上有很多張單；每 K 個 tick，最佳價移動一次。
+- **`both.100x85000`**：上面兩種疊加，約 88,000 張。
+
+每個 tick 仍然是一次改價加一次 ACK，讀的內容跟前面一樣：最佳價和 8 檔的已確認量。`orders_at_best` 另外會把最佳價那一檔的所有訂單 ID 拷貝到預先配置好的 numpy 陣列。下表是 22 輪的中位數，括號內是 Python 額外延遲。
+
+| scenario | orders | none | none_push | push_noview | flat_into | structured_into | orders_at_best |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `spread.0` | 34 | 955 | 1,055 | 1,330 (274) | 1,834 (879) | 2,472 (1,517) | 1,516 (561) |
+| `spread.1000` | 1,034 | 985 | 1,058 | 1,345 (287) | 1,905 (920) | 2,602 (1,617) | 1,531 (547) |
+| `spread.10000` | 10,034 | 1,007 | 1,064 | 1,344 (280) | 1,926 (919) | 2,574 (1,566) | 1,571 (563) |
+| `spread.85000` | 85,034 | 1,106 | 1,260 | 1,502 (242) | 2,079 (973) | 2,753 (1,647) | 1,699 (593) |
+| `spread.500000` | 500,034 | 1,482 | 1,627 | 1,883 (256) | 2,444 (962) | 3,090 (1,609) | 2,048 (566) |
+| `stacked.10` | 322 | 973 | 1,033 | 1,360 (327) | 1,861 (888) | 2,485 (1,512) | 1,548 (575) |
+| `stacked.100` | 3,202 | 1,024 | 1,146 | 1,473 (327) | 2,060 (1,035) | 2,718 (1,694) | 1,882 (858) |
+| `stacked.1000` | 32,002 | 1,426 | 1,669 | 1,999 (330) | 2,621 (1,196) | 3,310 (1,885) | 4,664 (3,238) |
+| `both.100x85000` | 88,202 | 1,469 | 1,808 | 2,188 (380) | 2,841 (1,372) | 3,479 (2,010) | 2,560 (1,091) |
+
+結論：
+
+1. **推送快照的 Python 額外延遲和掛單數無關**，從 34 張到 50 萬張都是約 240–380 ns，排名也和前面一樣，所以結論不變。快照只寫固定的 8 檔，每檔讀的是索引已經維護好的彙總量，不會逐張掃描訂單。
+2. **C++ 的成本會隨資料量上升**：每個 tick 從約 1.0 µs 增加到約 1.5 µs。這出現在 50 萬張單、每檔 1,000 張，或兩者疊加時。原因不是演算法：每檔的訂單是侵入式雙向鏈結串列，增刪都是 O(1)。比較可能的原因是工作集超過快取，每次改價要碰到的訂單和雜湊表項目大多是冷的。這部分不管用哪種 Python 讀法都一樣要付。
+3. **拉取彙總量（`flat_into`、`structured_into`）的成本大致固定**，只有在資料量最大的幾種情境會多 200–400 ns，原因同第 2 點。
+4. **逐張讀訂單的成本和該價位的掛單數成正比。** `orders_at_best` 在每檔 10 張時約 560 ns，每檔 1,000 張時約 3.2 µs，約每張 3 ns。若策略每個 tick 都需要逐張資訊，例如自己單的排隊位置，應該在 C++ 算好後放進快照欄位，不要每個 tick 拉整串訂單 ID。
+
 ## 方法
 
 - 量測環境：Intel Xeon 2.1 GHz KVM VM，4 vCPU，`taskset -c 2`，Python 3.13.18（有 GIL），clang 18 Release，pybind11 3.1.0，nanobind 3.1.0，numpy 2.5.3。
@@ -127,11 +156,12 @@ class Strategy:
 
 ### 驗證
 
-- **研究模組**（`test_latency_modules.py`，11 項）：
+- **研究模組**（`test_latency_modules.py`，15 項）：
   - 三種綁定在 300 個滾動 tick 中逐 tick 回傳相同資料（視窗滑動多次）。
   - 推送快照和主動拉取的結果一致。
   - 讀取區段檢查、錯誤的 buffer 型別或唯讀 buffer 會被拒絕。
   - ctypes 在讀取區段外會被拒絕。
+  - 放大後的 fixture（每檔 1／3／7 張，0／2,000／100,000 張遠價單）：每一步總掛單數和各檔張數不變；快照、主動拉取和逐張訂單 ID 一致；最佳價依預期移動。
 - **正式快照**（`python/tests/test_view.py` 新增 3 項，共 12 項）：
   - 版面配置與唯讀限制、只讀快照的讀取模式（`view=False`）。
   - 1,500 步隨機漫步，同時有買賣方向、遠價、`ahead`、深度 1，以及從未下單的 Book，每一步都與主動拉取的結果比對。
@@ -161,4 +191,7 @@ cmake -S cpp -B cpp/build-py -DCMAKE_BUILD_TYPE=Release -DOMS_PYTHON=ON -DOMS_PY
 cmake --build cpp/build-py -j 4 && ctest --test-dir cpp/build-py --output-on-failure
 PYTHONPATH=cpp/build-py taskset -c 2 python3 cpp/python/latency/bench_latency.py 21 200000 20000 > latency.csv
 python3 cpp/python/latency/summarize_latency.py latency.csv > docs/python-latency-results.md
+# 掛單數放大
+PYTHONPATH=cpp/build-py taskset -c 2 python3 cpp/python/latency/bench_scale.py 22 20000 > scale.csv
+python3 cpp/python/latency/bench_scale.py --summarize scale.csv
 ```

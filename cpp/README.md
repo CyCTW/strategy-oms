@@ -25,7 +25,7 @@
 - `include/sorted_deque_locator.hpp`：雙端排序陣列（AoS／SoA）與自適應（陣列↔B-tree）locator，見 [說明](../docs/sorted-deque.md)。
 - `include/slide_locator.hpp`：128／64 格環形滑動視窗 locator（外部為自適應 locator），見 [說明](../docs/sliding-window.md)。
 - `include/oms_view.hpp`：C++ 擁有寫入、外部只讀的 `Host`／`View`（讀取區段、過期／舊 handle 檢查）。
-- `python/latency/`：Python 存取延遲研究，以 pybind11、nanobind、手寫 C API 和 ctypes 存取同一個 fixture，並附量測與測試；`-DOMS_PY_LATENCY=ON` 才會建置，見 [說明](../docs/python-latency.md)。
+- `python/latency/`：Python 存取延遲研究，以 pybind11、nanobind、手寫 C API 和 ctypes 存取同一個 fixture，並附量測（`bench_latency.py`；掛單數放大用 `bench_scale.py`）與測試；`-DOMS_PY_LATENCY=ON` 才會建置，見 [說明](../docs/python-latency.md)。
 - `python/`：pybind11 模組 `oms_view`（`bind.hpp`、`module.cpp`）、嵌入 Python 的 `embed_host.cpp`、範例策略、pytest 與呼叫成本量測；`-DOMS_PYTHON=ON` 才會建置，見 [Python 唯讀存取](../docs/python-view.md)。
 - `include/flow.hpp`：簡化的 latest Replace 意圖／回報測試流程。
 - `include/measure.hpp`：計時、配置計數及分位數輸出。

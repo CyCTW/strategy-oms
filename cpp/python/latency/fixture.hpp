@@ -3,14 +3,20 @@
 // Every binding under test (pybind11, nanobind, raw CPython API, ctypes) wraps
 // this same C++ OMS so only the Python access path differs.
 //
-// Book: `width` consecutive bid levels (10 lots each) plus two far bids far
-// below the market (1 and 10,000; the cluster starts at 100,000).
-// Tick: the lowest near order is replaced to one tick above the best and
-// ACKed (two engine writes), so the best price and the window move every tick.
+// Book: `width` consecutive bid levels with `per_level` orders of 10 lots
+// each, plus two far bids far below the market (1 and 10,000; the cluster
+// starts at 100,000) and `far` extra resting bids on their own levels in
+// [10,001, 98,000] (wrapping onto shared levels beyond 87,999 orders).
+// Tick: the oldest order on the lowest near level is replaced to the top
+// level, or one tick above it once the top holds `per_level` orders, and
+// ACKed (two engine writes). With per_level = 1 the best price and the window
+// move every tick; the order count stays constant.
 #include "oms_view.hpp"
+#include <algorithm>
 #include <array>
 #include <deque>
 #include <limits>
+#include <stdexcept>
 
 namespace oms_latency {
 using namespace oms_view;
@@ -20,10 +26,12 @@ using namespace oms_view;
 // construct the fixture with depth 0 so they do not pay for the refresh.
 constexpr std::int64_t no_price = snap::no_price;
 
-inline Limits limits(std::size_t ticks) {
+inline Limits limits(std::size_t ticks, std::size_t orders = 0) {
   Limits l;
-  l.max_requests = 2 * ticks + 1'000;
-  l.max_reports = 2 * ticks + 1'000;
+  l.max_orders = std::max<std::size_t>(l.max_orders, orders + 1'000);
+  l.max_requests = 2 * ticks + orders + 1'000;
+  l.max_reports = 2 * ticks + orders + 1'000;
+  l.max_open_qty_per_book = 10 * Qty(orders + 1'000);
   return l;
 }
 
@@ -32,6 +40,7 @@ class Fixture {
   Book book_{1, 1, 1, 2330, true};
   std::deque<Id> near_; // order IDs by ascending price
   Price top_{};
+  std::size_t per_level_{1}, top_count_{};
   Id next_order_{1}, next_request_{1}, seq_{};
   std::optional<BookRef> ref_;
   const View<> *current_{}; // set inside read() for the ctypes path
@@ -46,13 +55,21 @@ class Fixture {
 
 public:
   explicit Fixture(std::size_t width = 32, std::size_t ticks = 100'000,
-                   std::size_t depth = 0)
-      : host_(4 * ticks + 1'000, limits(ticks)) {
+                   std::size_t depth = 0, std::size_t per_level = 1,
+                   std::size_t far = 0)
+      : host_(4 * ticks + 2 * (width * per_level + far) + 1'000,
+              limits(ticks, width * per_level + far)),
+        per_level_(per_level), top_count_(per_level) {
+    if (width == 0 || per_level == 0)
+      throw std::invalid_argument("width and per_level must be positive");
     for (std::size_t i = 0; i < width; ++i)
-      near_.push_back(place(100'000 + Price(i)));
+      for (std::size_t j = 0; j < per_level; ++j)
+        near_.push_back(place(100'000 + Price(i)));
     top_ = 100'000 + Price(width) - 1;
     place(1);
     place(10'000); // far refill bids well below the market
+    for (std::size_t i = 0; i < far; ++i)
+      place(10'001 + Price(i % 87'999));
     if (depth)
       snapshot_ = host_.watch(book_, depth);
     host_.read([&](View<> &v) { ref_ = v.book(book_); });
@@ -69,7 +86,12 @@ public:
     near_.pop_front();
     const auto req = next_request_++;
     const auto version = host_.engine().order(id)->version;
-    host_.apply(Replace{id, req, version, ++top_, 10});
+    if (top_count_ == per_level_) {
+      ++top_;
+      top_count_ = 0;
+    }
+    ++top_count_;
+    host_.apply(Replace{id, req, version, top_, 10});
     host_.on_report({1, ++seq_, id, Replaced{req, 1000 + id, top_, 10}});
     near_.push_back(id);
   }

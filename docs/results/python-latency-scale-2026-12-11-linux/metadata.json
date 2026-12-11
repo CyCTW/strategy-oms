@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-11",
+  "platform": "Linux x86_64 KVM VM, Intel(R) Xeon(R) Processor @ 2.10GHz, 4 vCPU",
+  "kernel": "6.18.44-fc-v1523",
+  "python": "3.13.18 (GIL build)",
+  "pybind11": "3.1.0",
+  "numpy": "2.5.3",
+  "cxx": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+  "build": "CMake Release, -DOMS_PYTHON=ON -DOMS_PY_LATENCY=ON",
+  "pinning": "taskset -c 2, sequential, otherwise idle container",
+  "command": "PYTHONPATH=cpp/build-py taskset -c 2 python3 cpp/python/latency/bench_scale.py 7 20000, then 15 more rounds (renumbered 7-21) appended",
+  "rounds": 22,
+  "ticks": 20000,
+  "commit_base": "256603ca405eaec75e708f835dce57ddf4376f36",
+  "sources": {
+    "cpp/include/oms_view.hpp": "2e9c735732b22ce409dc1ef443d8c4d17052eb31f51d2596285a2b9f80f4ab34",
+    "cpp/include/oms_index.hpp": "0468993f0c6e8f8505ab35f1294d5f39b4e7ef817a24c7f947f76b9caf932dd9",
+    "cpp/include/slide_locator.hpp": "a6a94a17679389c31c42d3b14ce22db1547887cda0c2448ffdaf8c211f16b99e",
+    "cpp/include/aligned_engine.hpp": "35524e30ab3dff089025350f07a506b14544b8bbab93eba1f65585b7ebf1f4fd",
+    "cpp/python/bind.hpp": "52d9716c41090bb4b41f29fe78ce8f21bc18121a684d02b7f7a7f7f716f3ef2f",
+    "cpp/python/latency/fixture.hpp": "448600774eaf41fda4ad30b16c2e3897d9f845ad86b1026b4c2c07471e778a42",
+    "cpp/python/latency/pb_module.cpp": "b505ecd02d195a07c4daa386683e5ca4bb28863a249ea31bd97041ee0e3e8760",
+    "cpp/python/latency/bench_scale.py": "4126a55d573ffd94c9ab0d421372d6c8ba9b34b89909f7781d95e2d261244e2f"
+  },
+  "binaries": {
+    "oms_lat_pb.cpython-313-x86_64-linux-gnu.so": "7038651b46280dc4a8140bf319ffd199375094a641211e23659b3961c8db2326"
+  },
+  "note": "bench_scale.py only gained the --summarize mode after the run; the measurement code is unchanged."
+}
