@@ -1,5 +1,7 @@
 # Python 唯讀存取（C++ OMS＋pybind11）
 
+> **2026-12-11 更新：最低延遲的讀法是推送快照**（`Host::watch` 加上不帶參數的 callback），每個 tick 的 Python 額外延遲約 250 ns，下文的主動拉取寫法約 1,400 ns。比較與 API 見 [Python 存取延遲](python-latency.md)。
+
 讓 Python 寫的策略邏輯在**同一個程序內**讀取 C++ OMS（`cpp/include/aligned_engine.hpp`）的訂單與價格索引。**Python 只讀；所有寫入（下單、改單、撤單、回報、恢復）都由 C++ 執行。**
 
 價格索引使用 `oms::SlideLocator<128>`，也就是 128 格分層環形滑動視窗，見 [sliding-window.md](sliding-window.md)。
@@ -110,17 +112,24 @@ class Strategy:
 
 重現方式：`PYTHONPATH=cpp/build-py taskset -c 2 python3 cpp/python/bench_view.py 200000 15`
 
+## 推送快照（最低延遲）
+
+`host.watch(book, depth, ahead=0)` 回傳一個 `Snapshot`。Host 每次開啟讀取區段時都會更新它。策略持有 `memoryview(snapshot)`，用 `SNAP_*`／`LV_*` 常數直接讀取，不需要呼叫 C++。版面配置與量測見 [python-latency.md](python-latency.md)。
+
+`testing.Host.read(callback, view=False)` 會呼叫 `callback()`，不建立 View。
+
 ## 整合方式
 
 **C++ 主程式嵌入 Python**（`cpp/python/embed_host.cpp`）：
 
 - C++ 程式擁有 `Host`，並以 `PYBIND11_EMBEDDED_MODULE` 註冊 `oms_view`。
-- 每次寫入（新單、ACK、成交、改單）之後，呼叫 `host.read([&](View<> &v){ strategy.attr("on_update")(v, event); })`。
-- 範例策略在 [`cpp/python/examples/strategy.py`](../cpp/python/examples/strategy.py)，會印出最佳價、預留量與前三檔價位。
+- 先用 `host.watch(bid, 3)` 註冊快照並交給策略。之後每次寫入（新單、ACK、成交、改單），都開啟讀取區段並呼叫不帶參數的 `on_tick()`；每第 4 次改呼叫 `on_update(view)`，示範主動拉取。
+- 範例策略在 [`cpp/python/examples/strategy.py`](../cpp/python/examples/strategy.py)，會從快照印出最佳價、預留量與前三檔價位。
 
 ```sh
 ./cpp/build-py/embed_host cpp/python/examples/strategy.py
 # accepted  best=10000 reserved=10 top=[10000:10+0]
+# accepted  pull: 2 levels, lowest=9999, orders at best=1
 # ...
 # replaced  best=10001 reserved=56 top=[10001:6+0 9999:10+0]
 ```
@@ -142,7 +151,7 @@ ctest --test-dir cpp/build-py --output-on-failure   # index_tests、python_view�
 
 ### 驗證
 
-- **pytest**（`cpp/python/tests/test_view.py`，9 項）：
+- **pytest**（`cpp/python/tests/test_view.py`，12 項，其中 3 項是推送快照的測試，見 [python-latency.md](python-latency.md#驗證)）：
   - 基本查詢、成交／改單／撤單流程、`levels_into`／`orders_at_into` 的邊界與型別檢查。
   - View 過期（包括在新區段使用舊 view）、讀取區段內寫入、巢狀區段、`recover` 後的 `StaleHandle`、錯誤對應。
   - 2,000 步隨機漫步，市價持續漂移並有 5% 遠價。每次檢查都比對 Python 參考模型的已確認量、待新單量、最佳價與預留量，並交叉比對 `levels`、`levels_into`、`level`、`orders_at` 和 `orders_at_into` 的結果。

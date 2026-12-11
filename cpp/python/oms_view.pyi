@@ -13,6 +13,25 @@ LEVEL_DTYPE: np.dtype
 """price i8, confirmed, new_qty, cancel_qty, replace_in, replace_out,
 uncertain, order_count (all u8)."""
 
+# Pushed snapshot layout (docs/python-latency.md): header fields, then
+# SNAP_COUNT rows of SNAP_FIELDS int64 values, most aggressive price first.
+SNAP_EPOCH: int
+SNAP_BEST: int
+SNAP_COUNT: int
+SNAP_RESERVED: int
+SNAP_UNCERTAIN: int
+SNAP_HEADER: int
+SNAP_FIELDS: int
+LV_PRICE: int
+LV_CONFIRMED: int
+LV_NEW_QTY: int
+LV_CANCEL_QTY: int
+LV_REPLACE_IN: int
+LV_REPLACE_OUT: int
+LV_UNCERTAIN: int
+LV_ORDER_COUNT: int
+NO_PRICE: int
+
 class OmsError(Exception): ...
 class ViewExpired(RuntimeError): ...
 class StaleHandle(RuntimeError): ...
@@ -65,6 +84,18 @@ class Book:
     @property
     def buy(self) -> bool: ...
     def __hash__(self) -> int: ...
+
+class Snapshot:
+    """Read-only int64 buffer refreshed by the host at every read scope.
+    Read it through memoryview(snapshot); index with the SNAP_*/LV_* constants.
+    """
+    @property
+    def book(self) -> Book: ...
+    @property
+    def depth(self) -> int: ...
+    @property
+    def ahead(self) -> int: ...
+    def __buffer__(self, flags: int) -> memoryview: ...
 
 class BookHandle:
     """Cacheable across read scopes; stale after the host recovers."""
@@ -178,7 +209,10 @@ class testing:
         def __init__(self, *, journal_capacity: int = 100_000,
                      max_orders: int = 10_000, max_order_qty: int = 1_000_000,
                      max_open_qty_per_book: int = 10_000_000) -> None: ...
-        def read(self, callback: Callable[[View], object]) -> object: ...
+        def read(self, callback: Callable[..., object],
+                 view: bool = True) -> object: ...
+        def watch(self, book: Book, depth: int, ahead: int = 0) -> Snapshot: ...
+        def unwatch(self, snapshot: Snapshot) -> None: ...
         def new_order(self, order_id: int, request_id: int, book: Book,
                       price: int, qty: int) -> "testing.Outcome": ...
         def cancel(self, order_id: int, request_id: int,

@@ -42,7 +42,7 @@ inline std::string book_repr(const Book &b) {
          ", buy=" + (b.buy ? "True" : "False") + ")";
 }
 
-inline void bind_views(py::module_ &m) {
+inline py::class_<View<>> bind_views(py::module_ &m) {
   m.doc() = "Read-only view of the C++ strategy OMS (prices and quantities "
             "are integer units)";
   PYBIND11_NUMPY_DTYPE(LevelRow, price, confirmed, new_qty, cancel_qty,
@@ -65,6 +65,23 @@ inline void bind_views(py::module_ &m) {
       oms_error;
   oms_error.call_once_and_store_result(
       [&]() { return py::object(py::exception<Error>(m, "OmsError")); });
+  // Pushed snapshot layout (oms_view::snap): index constants for Python.
+  m.attr("SNAP_EPOCH") = snap::epoch;
+  m.attr("SNAP_BEST") = snap::best;
+  m.attr("SNAP_COUNT") = snap::count;
+  m.attr("SNAP_RESERVED") = snap::reserved;
+  m.attr("SNAP_UNCERTAIN") = snap::uncertain;
+  m.attr("SNAP_HEADER") = snap::header;
+  m.attr("SNAP_FIELDS") = snap::fields;
+  m.attr("LV_PRICE") = snap::price;
+  m.attr("LV_CONFIRMED") = snap::confirmed;
+  m.attr("LV_NEW_QTY") = snap::new_qty;
+  m.attr("LV_CANCEL_QTY") = snap::cancel_qty;
+  m.attr("LV_REPLACE_IN") = snap::replace_in;
+  m.attr("LV_REPLACE_OUT") = snap::replace_out;
+  m.attr("LV_UNCERTAIN") = snap::uncertain_orders;
+  m.attr("LV_ORDER_COUNT") = snap::order_count;
+  m.attr("NO_PRICE") = snap::no_price;
   py::register_exception<ViewExpired>(m, "ViewExpired", PyExc_RuntimeError);
   py::register_exception<StaleHandle>(m, "StaleHandle", PyExc_RuntimeError);
   py::register_exception<WriteWhileReading>(m, "WriteWhileReading",
@@ -126,6 +143,21 @@ inline void bind_views(py::module_ &m) {
       .def("__hash__",
            [](const Book &b) { return py::int_(oms::BookHash{}(b)); })
       .def("__repr__", &book_repr);
+
+  py::class_<Snapshot, std::shared_ptr<Snapshot>>(
+      m, "Snapshot", py::buffer_protocol(),
+      "Read-only int64 buffer refreshed by the host at every read scope; "
+      "read it through memoryview(snapshot)")
+      .def_buffer([](Snapshot &s) {
+        return py::buffer_info(
+            const_cast<std::int64_t *>(s.data().data()), sizeof(std::int64_t),
+            py::format_descriptor<std::int64_t>::format(), 1,
+            {static_cast<py::ssize_t>(s.data().size())},
+            {static_cast<py::ssize_t>(sizeof(std::int64_t))}, true);
+      })
+      .def_property_readonly("book", &Snapshot::book)
+      .def_property_readonly("depth", &Snapshot::depth)
+      .def_property_readonly("ahead", &Snapshot::ahead);
 
   py::class_<BookRef>(m, "BookHandle",
                       "Cacheable handle for one Book; stale after recovery")
@@ -203,9 +235,9 @@ inline void bind_views(py::module_ &m) {
       .def_readonly("request_state", &IntentView::request_state)
       .def_readonly("status", &IntentView::status);
 
-  py::class_<PyView>(m, "View",
-                     "Read-only engine view, valid only inside its read scope")
-      .def_property_readonly("valid", &PyView::valid)
+  auto view = py::class_<PyView>(
+      m, "View", "Read-only engine view, valid only inside its read scope");
+  view.def_property_readonly("valid", &PyView::valid)
       .def_property_readonly("epoch", &PyView::epoch)
       .def_property_readonly("halted", &PyView::halted)
       .def("book", &PyView::book, py::arg("book"),
@@ -299,6 +331,7 @@ inline void bind_views(py::module_ &m) {
       .def("request", &PyView::request, py::arg("request_id"))
       .def("intent", &PyView::intent, py::arg("order_id"))
       .def("last_sequence", &PyView::last_sequence, py::arg("source"));
+  return view;
 }
 
 // Write path for tests and simulations. Strategies only receive View.
@@ -330,10 +363,25 @@ inline void bind_testing(py::module_ &parent) {
            py::arg("max_open_qty_per_book") = 10'000'000)
       .def(
           "read",
-          [](PyHost &h, const py::function &f) {
-            return h.read([&](PyView &v) { return f(v); });
+          [](PyHost &h, const py::function &f, bool view) {
+            if (view)
+              return h.read([&](PyView &v) { return f(v); });
+            // Snapshot-only reader: callback() without creating a View.
+            return h.read([&](PyView &) {
+              auto r = py::reinterpret_steal<py::object>(
+                  PyObject_CallNoArgs(f.ptr()));
+              if (!r)
+                throw py::error_already_set();
+              return r;
+            });
           },
-          py::arg("callback"), "Calls callback(view) inside a read scope")
+          py::arg("callback"), py::arg("view") = true,
+          "Calls callback(view), or callback() with view=False, inside a read "
+          "scope after refreshing watched snapshots")
+      .def("watch", &PyHost::watch, py::arg("book"), py::arg("depth"),
+           py::arg("ahead") = 0,
+           "Snapshot of a Book refreshed at every read scope")
+      .def("unwatch", &PyHost::unwatch, py::arg("snapshot"))
       .def(
           "new_order",
           [](PyHost &h, Id order_id, Id request_id, const Book &b, Price p,

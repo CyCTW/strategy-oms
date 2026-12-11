@@ -1,6 +1,7 @@
 #pragma once
 #include "aligned_engine.hpp"
 #include "slide_locator.hpp"
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -72,6 +73,7 @@ public:
   bool valid() const noexcept {
     return gate_->alive && gate_->open && gate_->epoch == epoch_;
   }
+  std::uint64_t engine_id() const noexcept { return gate_->engine_id; }
   std::uint64_t epoch() const noexcept { return epoch_; }
 
   std::optional<BookRef> book(const Book &b) const {
@@ -117,12 +119,102 @@ public:
   Id last_sequence(Id source) const { return e().last_sequence(source); }
 };
 
+// Pushed snapshot of one Book: the lowest-latency read path from Python
+// (docs/python-latency.md). The Host refreshes every watched Snapshot when it
+// opens a read scope, so a reader indexes plain int64 memory instead of
+// calling into C++. Layout of `data` (fixed size, never reallocated):
+//   [epoch, best, count, reserved, uncertain,
+//    count x (price, confirmed, new_qty, cancel_qty, replace_in, replace_out,
+//             uncertain, order_count)]
+// Levels run from the most aggressive price outward: for a buy Book the
+// prices best + ahead down to best - (depth - 1), for a sell Book best - ahead
+// up to best + (depth - 1). With no working price best is no_price and
+// count is 0. `epoch` equals the epoch of the read scope that refreshed it.
+namespace snap {
+constexpr std::size_t epoch = 0, best = 1, count = 2, reserved = 3,
+                      uncertain = 4, header = 5, fields = 8;
+constexpr std::size_t price = 0, confirmed = 1, new_qty = 2, cancel_qty = 3,
+                      replace_in = 4, replace_out = 5, uncertain_orders = 6,
+                      order_count = 7;
+constexpr std::int64_t no_price = std::numeric_limits<std::int64_t>::min();
+constexpr std::size_t max_levels = 4096;
+} // namespace snap
+
+class Snapshot {
+  Book book_;
+  std::size_t depth_, ahead_;
+  std::vector<std::int64_t> data_;
+  std::vector<LevelRow> rows_; // scratch, capacity depth + ahead
+  std::optional<BookRef> ref_;
+
+  static Price sat_add(Price p, std::size_t d) {
+    const auto max = std::numeric_limits<Price>::max();
+    return p > max - Price(d) ? max : p + Price(d);
+  }
+  static Price sat_sub(Price p, std::size_t d) {
+    const auto min = std::numeric_limits<Price>::min();
+    return p < min + Price(d) ? min : p - Price(d);
+  }
+
+public:
+  Snapshot(const Book &book, std::size_t depth, std::size_t ahead)
+      : book_(book), depth_(depth), ahead_(ahead),
+        data_(snap::header + snap::fields * (depth + ahead)) {
+    if (depth == 0 || depth + ahead > snap::max_levels)
+      throw std::invalid_argument("snapshot depth must be 1..4096 levels");
+    data_[snap::best] = snap::no_price;
+    rows_.reserve(depth + ahead);
+  }
+  const Book &book() const { return book_; }
+  std::size_t depth() const { return depth_; }
+  std::size_t ahead() const { return ahead_; }
+  const std::vector<std::int64_t> &data() const { return data_; }
+
+  template <class L> void refresh(const View<L> &v) {
+    data_[snap::epoch] = std::int64_t(v.epoch());
+    if (!ref_ || ref_->engine_id != v.engine_id())
+      ref_ = v.book(book_);
+    std::optional<Price> best;
+    if (ref_)
+      best = v.best(*ref_);
+    data_[snap::best] = best ? *best : snap::no_price;
+    data_[snap::reserved] = ref_ ? std::int64_t(v.reserved(*ref_)) : 0;
+    data_[snap::uncertain] = ref_ ? std::int64_t(v.uncertain(*ref_)) : 0;
+    rows_.clear();
+    if (best) {
+      const bool buy = book_.buy;
+      const auto lo = buy ? sat_sub(*best, depth_ - 1) : sat_sub(*best, ahead_);
+      const auto hi = buy ? sat_add(*best, ahead_) : sat_add(*best, depth_ - 1);
+      v.levels(*ref_, lo, hi, [&](const LevelRow &r) {
+        rows_.push_back(r);
+        return true;
+      });
+      if (buy)
+        std::reverse(rows_.begin(), rows_.end());
+    }
+    auto *out = data_.data() + snap::header;
+    for (const auto &r : rows_) {
+      out[snap::price] = r.price;
+      out[snap::confirmed] = std::int64_t(r.confirmed);
+      out[snap::new_qty] = std::int64_t(r.new_qty);
+      out[snap::cancel_qty] = std::int64_t(r.cancel_qty);
+      out[snap::replace_in] = std::int64_t(r.replace_in);
+      out[snap::replace_out] = std::int64_t(r.replace_out);
+      out[snap::uncertain_orders] = std::int64_t(r.uncertain);
+      out[snap::order_count] = std::int64_t(r.order_count);
+      out += snap::fields;
+    }
+    data_[snap::count] = std::int64_t(rows_.size());
+  }
+};
+
 template <class Locator = DefaultLocator> class Host {
   using E = Engine<Locator>;
   std::size_t capacity_;
   Limits limits_;
   std::unique_ptr<E> engine_;
   std::shared_ptr<Gate> gate_ = std::make_shared<Gate>();
+  std::vector<std::shared_ptr<Snapshot>> snapshots_;
 
   E &writable() {
     if (gate_->open)
@@ -156,8 +248,22 @@ public:
   }
   const E &engine() const { return *engine_; }
 
-  // Opens a read scope, passes a View to f, closes the scope on return or
-  // exception. Writes inside f throw WriteWhileReading.
+  // Registers a Snapshot refreshed at the start of every read scope.
+  std::shared_ptr<Snapshot> watch(const Book &book, std::size_t depth,
+                                  std::size_t ahead = 0) {
+    writable();
+    return snapshots_.emplace_back(
+        std::make_shared<Snapshot>(book, depth, ahead));
+  }
+  // Stops refreshing a Snapshot; it keeps its last contents.
+  void unwatch(const std::shared_ptr<Snapshot> &s) {
+    writable();
+    std::erase(snapshots_, s);
+  }
+
+  // Opens a read scope, refreshes watched Snapshots, passes a View to f, and
+  // closes the scope on return or exception. Writes inside f throw
+  // WriteWhileReading.
   template <class F> decltype(auto) read(F &&f) {
     if (gate_->open)
       throw std::logic_error("nested read scope");
@@ -168,6 +274,8 @@ public:
       ~Close() { g.open = false; }
     } close{*gate_};
     View<Locator> v(engine_.get(), gate_);
+    for (const auto &s : snapshots_)
+      s->refresh(v);
     return std::forward<F>(f)(v);
   }
 };

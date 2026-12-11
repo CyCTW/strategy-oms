@@ -4,7 +4,7 @@
 
 先前的預設 `IndexBackend::Adaptive`：每個 Book 價位少時用雙端排序陣列，超過 1,024 價位自動轉成原本的 B-tree，低於 256 價位再轉回。Rust 量測中，索引更新 p99 在多數近價群情境比 B-tree 低，例如 128 價持續換價 368 vs 757 ns；穩態更新幾乎不配置記憶體。完整 Engine 三段延遲則與 B-tree 相當。決策、數據與取捨見 [自適應預設索引](docs/adaptive-default.md)。它與原本的 B-tree（`IndexBackend::Standard`）仍可明確選擇。
 
-新增 [Python 唯讀存取](docs/python-view.md)：以 pybind11 讓 Python 策略在同一程序內唯讀查詢 C++ OMS（最佳價、價位彙總、價位區間 numpy 陣列、訂單、意圖），寫入全由 C++ 執行；View 只在讀取區段內有效，違規存取會丟出例外。熱路徑查詢約 150–250 ns／次（含 Python 呼叫）。
+新增 [Python 唯讀存取](docs/python-view.md)：以 pybind11 讓 Python 策略在同一程序內唯讀查詢 C++ OMS（最佳價、價位彙總、價位區間 numpy 陣列、訂單、意圖），寫入全由 C++ 執行；View 只在讀取區段內有效，違規存取會丟出例外。延遲比較見 [Python 存取延遲](docs/python-latency.md)：最低延遲的做法是 C++ 推送快照、Python 用 memoryview 讀取（`Host::watch` 加上不帶參數的 callback）。每個 tick 的 Python 額外延遲約 250 ns；先前以 pybind11 主動拉取的寫法約 1,400 ns，ctypes 約 2,000 ns。
 
 v0.4 的價格索引候選比較（B-tree、Pool AVL）見 [索引設計與 API 遷移](docs/price-index.md)、[量測結果](docs/index-benchmark-results.md)。
 

@@ -56,10 +56,29 @@ if(OMS_PYTHON)
   target_link_libraries(embed_host PRIVATE oms_index absl::flat_hash_map pybind11::embed)
   # Same hidden visibility as pybind11 modules (GCC -Wattributes otherwise).
   set_target_properties(embed_host PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  # Python access latency study (docs/python-latency.md): the same queries
+  # bound with pybind11, nanobind and the raw CPython API (+ ctypes exports).
+  option(OMS_PY_LATENCY "Build the Python access latency study modules" OFF)
+  if(OMS_PY_LATENCY)
+    find_package(nanobind CONFIG REQUIRED)
+    pybind11_add_module(oms_lat_pb python/latency/pb_module.cpp)
+    target_include_directories(oms_lat_pb PRIVATE python python/latency)
+    target_link_libraries(oms_lat_pb PRIVATE oms_index absl::flat_hash_map)
+    nanobind_add_module(oms_lat_nb NOMINSIZE python/latency/nb_module.cpp)
+    target_include_directories(oms_lat_nb PRIVATE python python/latency)
+    target_link_libraries(oms_lat_nb PRIVATE oms_index absl::flat_hash_map)
+    Python_add_library(oms_lat_c MODULE WITH_SOABI python/latency/c_module.cpp)
+    target_include_directories(oms_lat_c PRIVATE python/latency)
+    target_link_libraries(oms_lat_c PRIVATE oms_index absl::flat_hash_map)
+    set_target_properties(oms_lat_c PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    add_test(NAME python_latency
+             COMMAND ${Python_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/python/latency/test_latency_modules.py)
+    set_tests_properties(python_latency PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:oms_lat_c>")
+  endif()
   add_test(NAME python_view
            COMMAND ${Python_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/python/tests)
   set_tests_properties(python_view PROPERTIES ENVIRONMENT "PYTHONPATH=$<TARGET_FILE_DIR:oms_view>")
   add_test(NAME embed_host
            COMMAND embed_host ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/strategy.py)
-  set_tests_properties(embed_host PROPERTIES PASS_REGULAR_EXPRESSION "replaced  best=10001")
+  set_tests_properties(embed_host PROPERTIES PASS_REGULAR_EXPRESSION "replaced  best=10001 reserved=56 top=\\[10001:6\\+0 9999:10\\+0\\]")
 endif()

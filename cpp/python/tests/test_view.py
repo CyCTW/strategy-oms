@@ -315,3 +315,134 @@ def test_levels_into_preallocated():
         return True
 
     assert read(host, check)
+
+
+# ------------------------------------------------------------ pushed snapshot
+H, F = oms_view.SNAP_HEADER, oms_view.SNAP_FIELDS
+FIELDS = ("price", "confirmed", "new_qty", "cancel_qty", "replace_in",
+          "replace_out", "uncertain", "order_count")
+
+
+def expected_snapshot(v, book, depth, ahead):
+    """Snapshot contents rebuilt from pulled queries."""
+    h = v.book(book)
+    best = None if h is None else v.best(h)
+    if best is None:
+        return [v.epoch, oms_view.NO_PRICE, 0, 0 if h is None else v.reserved(h),
+                0 if h is None else v.uncertain(h)], []
+    lo, hi = ((best - (depth - 1), best + ahead) if book.buy
+              else (best - ahead, best + depth - 1))
+    lo, hi = max(lo, -2**63), min(hi, 2**63 - 1)
+    rows = v.levels(h, lo, hi)[:: -1 if book.buy else 1]
+    flat = [int(r[f]) for r in rows for f in FIELDS]
+    return [v.epoch, best, len(rows), v.reserved(h), v.uncertain(h)], flat
+
+
+def check_snapshot(v, mv, snap):
+    head, flat = expected_snapshot(v, snap.book, snap.depth, snap.ahead)
+    assert list(mv[:H]) == head
+    assert list(mv[H:H + len(flat)]) == flat
+
+
+def test_snapshot_layout_and_refresh():
+    host = Host()
+    d = Driver(host)
+    s = host.watch(BID, 3, ahead=1)
+    mv = memoryview(s)
+    assert (mv.format, mv.itemsize, mv.readonly) == ("q", 8, True)
+    assert len(mv) == H + 4 * F
+    with pytest.raises(TypeError):
+        mv[0] = 1
+    assert host.read(lambda v: list(mv[:H])) == [1, oms_view.NO_PRICE, 0, 0, 0]
+    for i, p in enumerate([100_00, 99_99, 99_97, 50_00]):
+        d.place(i + 1, BID, p)
+    d.place(5, BID, 100_01, qty=4, accept=False)  # pending, ahead of best
+
+    def check(v):
+        assert mv[oms_view.SNAP_EPOCH] == v.epoch
+        assert mv[oms_view.SNAP_BEST] == 100_00
+        assert mv[oms_view.SNAP_COUNT] == 3  # 100_01, 100_00, 99_99 (99_98 empty)
+        assert [mv[H + i * F + oms_view.LV_PRICE] for i in range(3)] == [
+            100_01, 100_00, 99_99]
+        assert mv[H + oms_view.LV_NEW_QTY] == 4
+        assert mv[H + F + oms_view.LV_CONFIRMED] == 10
+        assert mv[H + F + oms_view.LV_ORDER_COUNT] == 1
+        assert mv[oms_view.SNAP_RESERVED] == 44
+        check_snapshot(v, mv, s)
+        return True
+
+    assert host.read(check)
+    # Snapshot-only read: no View is created.
+    assert host.read(lambda: mv[oms_view.SNAP_BEST], view=False) == 100_00
+    with pytest.raises(oms_view.WriteWhileReading):
+        host.read(lambda v: host.watch(ASK, 1))
+
+
+def test_snapshot_random_walk_both_sides():
+    rng = random.Random(11)
+    host = Host(journal_capacity=200_000, max_orders=5_000,
+                max_open_qty_per_book=10**12)
+    d = Driver(host)
+    snaps = [host.watch(BID, 8), host.watch(ASK, 5, ahead=3),
+             host.watch(BID, 1), host.watch(Book(strategy=9), 4)]
+    views = [memoryview(s) for s in snaps]
+    live = {}
+    oid = 0
+    mid = 0
+    for step in range(1_500):
+        mid += rng.choice((-1, 0, 1))
+        r = rng.random()
+        if r < 0.5 or not live:
+            oid += 1
+            book = BID if rng.random() < 0.5 else ASK
+            far = rng.random() < 0.05
+            off = rng.randint(0, 12)
+            price = (mid - off if book.buy else mid + 100 + off)
+            if far:
+                price += rng.choice((-1, 1)) * rng.randint(10**6, 10**9)
+            d.place(oid, book, price, rng.randint(1, 9),
+                    accept=rng.random() < 0.85)
+            live[oid] = True
+        else:
+            o = rng.choice(list(live))
+            order = host.read(lambda v: v.order(o))
+            if order.pending is not None or order.lifecycle != oms_view.Lifecycle.WORKING:
+                continue
+            req = d.next_req()
+            host.cancel(o, req, order.version)
+            d.seq += 1
+            host.canceled(1, d.seq, o, req)
+            del live[o]
+
+        def check(v):
+            for s, mv in zip(snaps, views):
+                check_snapshot(v, mv, s)
+
+        host.read(check)
+
+
+def test_snapshot_extreme_prices_and_recovery():
+    host = Host()
+    d = Driver(host)
+    low, high = -2**63 + 1, 2**63 - 2
+    s_bid, s_ask = host.watch(BID, 8, ahead=4), host.watch(ASK, 8, ahead=4)
+    bid, ask = memoryview(s_bid), memoryview(s_ask)
+    d.place(1, BID, low)
+    d.place(2, ASK, high)
+
+    def check(v):
+        assert bid[oms_view.SNAP_BEST] == low and bid[H] == low
+        assert ask[oms_view.SNAP_BEST] == high and ask[H] == high
+        check_snapshot(v, bid, s_bid)
+        check_snapshot(v, ask, s_ask)
+    host.read(check)
+    host.recover()  # new engine: the snapshot looks the Book up again
+    host.read(check)
+    assert host.read(lambda v: bid[oms_view.SNAP_UNCERTAIN]) == 1
+    host.unwatch(s_bid)
+    epoch = bid[oms_view.SNAP_EPOCH]
+    host.read(lambda v: None)
+    assert bid[oms_view.SNAP_EPOCH] == epoch  # no longer refreshed
+    assert ask[oms_view.SNAP_EPOCH] == epoch + 1
+    with pytest.raises(ValueError):
+        host.watch(BID, 0)
